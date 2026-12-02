@@ -939,6 +939,8 @@ class MegatronWorker:
                     ),
                     # The support scorer validates loss-active targets against captured support.
                     "loss_mask": micro.get("loss_mask") if self.enable_sample_support_replay else None,
+                    # With attention_mask, gives each row's prompt length (models keyed on the engine's prompt).
+                    "response_mask": micro.get("response_mask"),
                     "sub_seq_lengths": micro.get("sub_seq_lengths"),
                     **vlm_inputs,
                 }

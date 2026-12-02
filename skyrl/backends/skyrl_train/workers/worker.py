@@ -295,13 +295,11 @@ class DistributedTorchRayActor:
         def gpu_numa_node():
             """NUMA node of the GPU this worker owns, or None if it can't be determined.
 
-            Ray masks CUDA_VISIBLE_DEVICES down to this worker's single GPU, so cuda:0 is
-            that GPU and its PCI affinity is the exact answer -- no rank-to-socket heuristic
-            needed (and none works: with one visible device, GPU-count-based sharding sends
-            every rank but 0 to the last node).
+            Ray may expose only the assigned GPU or preserve all visible devices. The worker
+            selects its assigned device before offload, so its PCI address works in both modes.
             """
             try:
-                props = torch.cuda.get_device_properties(0)
+                props = torch.cuda.get_device_properties(torch.cuda.current_device())
                 bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
             except Exception:
                 return None
