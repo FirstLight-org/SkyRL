@@ -1644,7 +1644,7 @@ class InferenceEngineConfig(BaseConfig):
     """Pass-through kwargs for the vLLM engine.
     Names must match the engine's args. Applied last, so they silently override config-derived
     engine args (e.g. ``tensor_parallel_size``). The exception is ``logprobs_mode``, which is
-    always ``"processed_logprobs"``; any other value is rejected.
+    always ``"processed_logprobs"``; any other value is rejected. With ``isoexec`` set it is ``"raw_logprobs"``.
 
     For HuggingFace config overrides such as RoPE scaling, use
     ``engine_init_kwargs.hf_overrides.rope_parameters`` and set the matching trainer-side override
@@ -1958,6 +1958,8 @@ class TrainerConfig(BaseConfig):
     See https://docs.skyrl.ai/docs/checkpointing-logging/logging"""
     enable_ray_gpu_monitor: bool = True
     """Enable background Ray GPU/RAM metrics collection and logging to wandb."""
+    extra_runtime_env_vars: Dict[str, str] = field(default_factory=dict)
+    """Environment variables added to the Ray runtime env of every trainer and inference actor, after SkyRL's own."""
     log_mfu: bool = True
     """Log model FLOPs utilization (MFU) metrics for policy training each step.
 
@@ -2286,6 +2288,10 @@ class SkyRLTrainConfig(BaseConfig):
     ``from_cli_overrides``): ``trainer.policy.model.path=...`` sets
     ``SkyRLTrainConfig.trainer.policy.model.path``.
     """
+
+    isoexec: Optional[Dict[str, Any]] = None
+    """IsoExec options (keys defined and validated by the IsoExec package): bit-identical trainer and engine
+    logprobs. ``None`` disables it."""
 
     data: DataConfig = field(default_factory=DataConfig)
     trainer: TrainerConfig = field(default_factory=TrainerConfig)
