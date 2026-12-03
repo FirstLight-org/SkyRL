@@ -757,6 +757,10 @@ async def _build_and_serve_vllm_server(
 
         logger.info("Enabling RayPrometheusStatLogger for vLLM engine metrics")
         stat_loggers = [RayPrometheusStatLogger]
+    if os.environ.get("SKYRL_VLLM_STEPS_DIR"):
+        from skyrl.backends.skyrl_train.inference_servers.step_recorder import StepRecorder
+
+        stat_loggers = [*(stat_loggers or []), StepRecorder]
 
     engine = AsyncLLMEngine.from_engine_args(
         engine_args=engine_args,
