@@ -150,6 +150,9 @@ def apply_deepseek_v41_patches() -> bool:
         if getattr(self, "engram", None) is not None:
             hashes = forward_state().engram_hashes
             assert hashes is not None, "DeepSeek-V4.1 engram needs the model's input_ids"
+            if self.config.sequence_parallel:
+                # The hashes cover the whole sequence; under SP this layer holds only this rank's tokens.
+                hashes = hashes.chunk(self.tp_group.size(), dim=0)[self.tp_group.rank()]
             hidden_states = self.engram(hidden_states, hashes[:, :, self.engram_hash_index])
         return layer_forward(self, hidden_states, *args, **kwargs)
 

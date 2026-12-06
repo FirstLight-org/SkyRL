@@ -11,6 +11,7 @@ its own copy), so weight sync skips them.
 
 import dataclasses
 import os
+from dataclasses import dataclass
 
 import torch
 from megatron.bridge.models.conversion import quantization_utils
@@ -79,10 +80,38 @@ def _local_checkpoint_dir(name_or_path: str) -> str:
     return snapshot_download(name_or_path)
 
 
+@dataclass
+class DeepSeekV41HybridModelProvider(DeepSeekV4HybridModelProvider):
+    """V4's provider with TP: megatron-core asserts TP 1 for ``dsv4_hybrid``, so ``finalize`` checks V4.1's TP needs and
+    runs the rest of the validation at TP 1 (only the expert TP default and GTP depend on TP; handled here)."""
+
+    def finalize(self) -> None:
+        tp = self.tensor_model_parallel_size
+        if tp == 1:
+            return super().finalize()
+        if self.num_attention_heads % tp or self.output_projection_groups % tp:
+            raise ValueError(
+                f"DeepSeek-V4.1 shards its {self.num_attention_heads} query heads in {self.output_projection_groups} "
+                f"output groups over TP: TP {tp} must divide both"
+            )
+        if not self.sequence_parallel:
+            raise ValueError("DeepSeek-V4.1 under tensor parallelism requires sequence parallelism")
+        if self.tensor_parallel_num_weight_shards is not None:
+            raise ValueError("DeepSeek-V4.1 under tensor parallelism does not support GTP weight sharding")
+        if self.expert_tensor_parallel_size is None:
+            # megatron-bridge's default (1 under expert parallelism), else megatron-core's (the TP size).
+            self.expert_tensor_parallel_size = 1 if self.expert_model_parallel_size > 1 else tp
+        self.tensor_model_parallel_size, self.sequence_parallel = 1, False
+        try:
+            super().finalize()
+        finally:
+            self.tensor_model_parallel_size, self.sequence_parallel = tp, True
+
+
 @MegatronModelBridge.register_bridge(
     source="DeepseekV41ForCausalLM",
     target=HybridModel,
-    provider=DeepSeekV4HybridModelProvider,
+    provider=DeepSeekV41HybridModelProvider,
     model_type="deepseek_v41",
 )
 class DeepSeekV41Bridge(DeepSeekV4Bridge):
@@ -245,10 +274,12 @@ class DeepSeekV41Bridge(DeepSeekV4Bridge):
                 AutoMapping(f"{inner}.input_layernorm.weight", f"{ck}.attn_norm.weight"),
                 AutoMapping(f"{attn}.linear_q_down_proj.weight", f"{ck}.attn.wq_a.weight"),
                 AutoMapping(f"{attn}.q_layernorm.weight", f"{ck}.attn.q_norm.weight"),
+                # Query heads are split over TP (attention.py): wq_b by head (column-parallel), wo_a by output group,
+                # wo_b row-parallel over the groups, the sinks by head. The single KV head (wkv) is replicated.
                 AutoMapping(f"{attn}.linear_q_up_proj.weight", f"{ck}.attn.wq_b.weight"),
-                AutoMapping(f"{attn}.linear_kv_proj.weight", f"{ck}.attn.wkv.weight"),
+                ReplicatedMapping(f"{attn}.linear_kv_proj.weight", f"{ck}.attn.wkv.weight"),
                 AutoMapping(f"{attn}.kv_layernorm.weight", f"{ck}.attn.kv_norm.weight"),
-                ReplicatedMapping(f"{attn}.linear_o_group_proj", f"{ck}.attn.wo_a.weight"),
+                ColumnParallelMapping(f"{attn}.linear_o_group_proj", f"{ck}.attn.wo_a.weight"),
                 AutoMapping(f"{attn}.linear_proj.weight", f"{ck}.attn.wo_b.weight"),
                 ColumnParallelMapping(f"{core}.attn_sink", f"{ck}.attn.attn_sink"),
             ]
