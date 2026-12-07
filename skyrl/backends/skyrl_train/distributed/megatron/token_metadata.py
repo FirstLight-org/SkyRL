@@ -51,11 +51,13 @@ def build_token_metadata_layout(
     fp8_enabled: bool,
     fp8_recipe: Optional[str] = None,
     seq_align: int = 1,
+    min_total_tokens: int = 0,
 ) -> TokenMetadataLayout:
     """Compute the shared layout once for all replayed token metadata.
 
     ``seq_align`` must match the extra unpacked-length alignment ``remove_left_padding`` applied to the model
-    input, so replayed metadata covers every token.
+    input, and ``min_total_tokens`` the packed stream's minimum length (``preprocess_packed_seqs``), so replayed
+    metadata covers every token.
     """
     import megatron.core.parallel_state as mpu
 
@@ -79,6 +81,10 @@ def build_token_metadata_layout(
     cp_size = mpu.get_context_parallel_world_size()
     align_size = get_packed_seq_align_size(tp_size, cp_size, fp8_enabled=fp8_enabled, fp8_recipe=fp8_recipe)
     padded_sequence_lengths_tensor = sequence_lengths_tensor + (-sequence_lengths_tensor % align_size)
+    if min_total_tokens > 0:
+        short = -(-min_total_tokens // align_size) * align_size - int(padded_sequence_lengths_tensor.sum())
+        if short > 0:
+            padded_sequence_lengths_tensor[-1] += short
     padded_sequence_lengths = padded_sequence_lengths_tensor.tolist()
     cu_seqlens_padded = torch.cat(
         (

@@ -39,9 +39,13 @@ and the optional KV fake-quant below.
 
 TP (with sequence parallelism) shards the query heads (``wq_b``, sinks, ``wo_a`` groups, ``wo_b``); the single KV
 head and what builds it stay replicated, their gradients partial sums that Megatron adds over TP.
+
+Packed (THD) microbatches run as one row of documents (``PackedDocs``); window, compressor groups, RoPE and indexer
+restart per document. megatron-core's own packed DSv4 path is V4's (other compressor / indexer), so it is not used.
 """
 
 import copy
+import itertools
 import os
 import threading
 from contextlib import contextmanager
@@ -50,6 +54,8 @@ from typing import Optional
 
 import torch
 from megatron.core.extensions.transformer_engine import TELinear
+from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
+from megatron.core.models.common.embeddings import apply_rotary_pos_emb
 from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
     YarnRotaryEmbedding,
 )
@@ -141,7 +147,85 @@ class CSA2State:
     compress_ratio: Optional[int] = None
     indexer_k: Optional[torch.Tensor] = None  # [n_c, b, index_head_dim], RoPE'd, detached
     global_indices: Optional[torch.Tensor] = None  # [b, sq, topk] int32 compressed positions, -1 = none
-    candidates: Optional[torch.Tensor] = None  # [sq, b, n_c] bool
+    # [sq, b, n_c] bool; packed: one [L_d, 1, n_d] tensor per document (None where it has no compressed position)
+    candidates: Optional[torch.Tensor] = None
+
+
+@dataclass
+class PackedCompression:
+    """A ratio's compressed rows of a packed stream: each document's ``L_d // ratio`` groups (partial tail dropped)."""
+
+    ratio: int
+    bounds: tuple  # host prefix sums of the documents' compressed row counts
+    positions: torch.Tensor  # [n_c] RoPE position of each compressed row in its document (its first token's)
+    rows: Optional[torch.Tensor]  # [n_c * ratio] source rows; None when the groups are the stream's consecutive rows
+
+    @property
+    def count(self) -> int:
+        return self.bounds[-1]
+
+
+class PackedDocs:
+    """A packed (THD) microbatch's documents at megatron-core's padded boundaries; built once per forward, shared by
+    every layer (one host copy of the boundaries)."""
+
+    def __init__(self, cu: torch.Tensor):
+        self.cu = cu
+        self.bounds = tuple(int(c) for c in cu.tolist())
+        self.lengths = tuple(b - a for a, b in zip(self.bounds[:-1], self.bounds[1:]))
+        assert all(n >= 0 for n in self.lengths), f"packed boundaries must not decrease: {self.bounds}"
+        self.total = self.bounds[-1]
+        self.max_len = max(self.lengths, default=0)
+        device = cu.device
+        lengths = torch.tensor(self.lengths, device=device)
+        self.starts = torch.repeat_interleave(cu[:-1].long(), lengths, output_size=self.total)  # [T] document start
+        self.positions = torch.arange(self.total, device=device) - self.starts  # [T] position in the document
+        self._compression = {}
+        self._window = {}
+
+    def compression(self, ratio: int) -> PackedCompression:
+        if ratio not in self._compression:
+            if ratio == 1:
+                packed = PackedCompression(1, self.bounds, self.positions, None)
+            else:
+                counts = [n // ratio for n in self.lengths]
+                bounds = (0, *itertools.accumulate(counts))
+                device = self.cu.device
+                doc = torch.repeat_interleave(
+                    torch.arange(len(counts), device=device),
+                    torch.tensor(counts, device=device),
+                    output_size=bounds[-1],
+                )
+                group = torch.arange(bounds[-1], device=device) - torch.tensor(bounds[:-1], device=device)[doc]
+                rows = None
+                if any(n % ratio for n in self.lengths):
+                    rows = (self.cu.long()[doc] + group * ratio).unsqueeze(1) + torch.arange(ratio, device=device)
+                    rows = rows.flatten()
+                packed = PackedCompression(ratio, bounds, group * ratio, rows)
+            self._compression[ratio] = packed
+        return self._compression[ratio]
+
+    def window_idxs(self, window_size: int) -> torch.Tensor:
+        """``get_window_topk_idxs`` within each document: ``[1, T, window]``, -1 = none."""
+        if window_size not in self._window:
+            rows = torch.arange(self.total, device=self.cu.device)
+            window = torch.maximum(rows - window_size + 1, self.starts).unsqueeze(1) + torch.arange(
+                window_size, device=rows.device
+            )
+            self._window[window_size] = torch.where(window > rows.unsqueeze(1), -1, window).unsqueeze(0)
+        return self._window[window_size]
+
+
+def packed_docs(packed_seq_params) -> PackedDocs:
+    """The ``PackedDocs`` of ``packed_seq_params``, cached in this model forward's state."""
+    assert packed_seq_params.qkv_format == "thd", f"packed sequences must be THD, got {packed_seq_params.qkv_format}"
+    cu = packed_seq_params.cu_seqlens_q_padded
+    if cu is None:
+        cu = packed_seq_params.cu_seqlens_q
+    state = forward_state()
+    if state.packed is None or state.packed.cu is not cu:
+        state.packed = PackedDocs(cu)
+    return state.packed
 
 
 class ForwardState:
@@ -155,6 +239,7 @@ class ForwardState:
         self.csa2 = CSA2State()
         self.pending_pre = None  # [s, b, hc] mHC pre-mix for the next sublayer
         self.engram_hashes = None  # [s, b, n_engram_layers, cols]
+        self.packed = None  # PackedDocs of a packed (THD) forward
 
 
 _state = threading.local()
@@ -172,6 +257,43 @@ def is_v41(config) -> bool:
 
 def logical_layer_id(layer_number: int) -> int:
     return (layer_number - 1) // 2
+
+
+def _apply_rope_at(x, nope_dim, pos_dim, rotary_pos_emb_module, config, positions, table_len, cp_group):
+    """``csa._apply_rope`` with each row of ``x`` ``[rows, b, (heads,) dim]`` at its own position (``positions``)."""
+    squeeze_head = x.dim() == 3
+    if squeeze_head:
+        x = x.unsqueeze(-2)
+    if config.apply_rope_fusion:
+        # packed_seq=True like DSv4HybridAttention's packed calls on the same module, which keeps its cache.
+        cos, sin = rotary_pos_emb_module.get_cached_cos_sin(table_len, dtype=x.dtype, packed_seq=True, mscale=1.0)
+        out = fused_mla_rope_inplace(
+            x,
+            cos.index_select(0, positions),
+            sin.index_select(0, positions),
+            nope_dim,
+            pos_dim,
+            None,
+            cp_group.rank(),
+            cp_group.size(),
+            remove_interleaving=True,
+        )
+    else:
+        emb = rotary_pos_emb_module(table_len, packed_seq=True)
+        emb = (emb[0] if isinstance(emb, tuple) else emb).index_select(0, positions)
+        x_nope, x_pe = torch.split(x, [nope_dim, pos_dim], dim=-1)
+        x_pe = apply_rotary_pos_emb(
+            x_pe,
+            emb,
+            config=config,
+            cu_seqlens=None,
+            mscale=1.0,
+            cp_group=cp_group,
+            mla_rotary_interleaved=True,
+            mla_output_remove_interleaving=True,
+        )
+        out = torch.cat([x_nope, x_pe], dim=-1)
+    return out.squeeze(-2) if squeeze_head else out
 
 
 @torch.no_grad()
@@ -301,7 +423,7 @@ class CSA2Compressor(MegatronModule):
     """Pools ``compress_ratio`` consecutive tokens into one KV latent (reference ``Compressor``).
 
     Returns the normalized latent before RoPE, ``[sq // ratio, b, head_dim]``, or None when the sequence
-    is shorter than one group.
+    is shorter than one group. A packed stream (``packed``) gives each document's groups instead.
     """
 
     def __init__(self, config, compress_ratio: int, head_dim: int, name=None):
@@ -315,16 +437,19 @@ class CSA2Compressor(MegatronModule):
         )
         self.norm = _rms_norm_module(config, head_dim)
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, packed: Optional[PackedCompression] = None):
         sq, b, _ = x.size()
         ratio = self.compress_ratio
-        if sq < ratio:
+        n_c = sq // ratio if packed is None else packed.count
+        if n_c == 0:
             return None
         kv, _ = self.linear_wkv(x)
         if ratio == 1:
             return self.norm(kv)
         score, _ = self.linear_wgate(x)
-        n_c = sq // ratio
+        if packed is not None and packed.rows is not None:
+            # A document's length is not a multiple of the ratio: gather each document's groups.
+            kv, score = kv.index_select(0, packed.rows), score.index_select(0, packed.rows)
         kv = kv[: n_c * ratio].view(n_c, ratio, b, -1)
         score = score[: n_c * ratio].view(n_c, ratio, b, -1)
         # Softmax pooling in fp32, as the reference does.
@@ -446,8 +571,20 @@ class CompressedSparseAttention2(MegatronModule):
                 qr = gather_from_sequence_parallel_region(qr.detach(), group=self.sp_group)
         return x, qr
 
-    def _rope(self, x, n, ratio):
+    def _rope(self, x, n, ratio, docs: Optional[PackedDocs] = None):
+        """RoPE of ``n`` rows at positions ``i * ratio``, or (``docs``) at each row's position in its document."""
         pos_dim = self.config.qk_pos_emb_head_dim
+        if docs is not None:
+            return _apply_rope_at(
+                x,
+                x.size(-1) - pos_dim,
+                pos_dim,
+                self.rotary_pos_emb,
+                self.config,
+                docs.compression(ratio).positions,
+                docs.max_len,
+                cp_group=self.pg_collection.cp,
+            )
         return _apply_rope(
             x,
             x.size(-1) - pos_dim,
@@ -459,23 +596,14 @@ class CompressedSparseAttention2(MegatronModule):
             cp_group=self.pg_collection.cp,
         )
 
-    @torch.no_grad()
-    def _select_topk(self, x, qr, state, sq, n_c):
-        """Indexer top-k over the shared compressed positions: ``[b, sq, topk]`` int32, -1 = none."""
-        indexer = self.indexer
+    def _score_topk(self, q, weights, k, candidates=None):
+        """Indexer top-k of sequences starting at position 0: positions ``[sq, b, topk]`` (-1 = none) and, on the
+        candidate source, the candidate mask ``[sq, b, n_c]`` (passed back as ``candidates`` to later layers)."""
         ratio = self.compress_ratio
-        q, _ = indexer.linear_wq_b(qr.detach())
-        q = q.view(sq, q.size(1), indexer.n_heads, indexer.head_dim)
-        q = self._rope(q, sq, 1)
-        if FAKE_QUANT_KV == fake_quant.RECIPE:
-            q = fake_quant.index_q(q)
-        q = q.float()
-        weights, _ = indexer.linear_weights_proj(x.detach())
-        weights = weights.float() * (indexer.softmax_scale * indexer.n_heads**-0.5)
-        k = state.indexer_k.float()  # [n_c, b, d]
-        topk = min(indexer.index_topk, n_c)
-        positions = torch.arange(n_c, device=x.device)
-        candidates = [] if self.is_candidate_source else None
+        sq, n_c = q.size(0), k.size(0)
+        topk = min(self.indexer.index_topk, n_c)
+        positions = torch.arange(n_c, device=q.device)
+        new_candidates = [] if self.is_candidate_source else None
         out = []
         for s0 in range(0, sq, _INDEXER_CHUNK):
             s1 = min(s0 + _INDEXER_CHUNK, sq)
@@ -484,24 +612,58 @@ class CompressedSparseAttention2(MegatronModule):
             else:
                 scores = torch.einsum("sbhd,tbd->sbht", q[s0:s1], k).relu_()
                 scores = (scores * weights[s0:s1].unsqueeze(-1)).sum(dim=2)  # [c, b, n_c]
-            compress_lens = (torch.arange(s0 + 1, s1 + 1, device=x.device) // ratio).view(-1, 1, 1)
+            compress_lens = (torch.arange(s0 + 1, s1 + 1, device=q.device) // ratio).view(-1, 1, 1)
             scores.masked_fill_(positions >= compress_lens, -torch.inf)
             if self.is_candidate_source:
-                candidates.append(
+                new_candidates.append(
                     select_candidate_blocks(
                         scores, compress_lens, self.candidate_topk_blocks, self.candidate_block_size
                     )
                 )
             elif self.uses_candidates:
-                scores.masked_fill_(~state.candidates[s0:s1], -torch.inf)
+                scores.masked_fill_(~candidates[s0:s1], -torch.inf)
             if FAKE_QUANT_KV == fake_quant.RECIPE:  # BF16 scores tie often: the engine keeps the lower position
                 vals, idxs = fake_quant.index_topk(scores, topk)
             else:
                 vals, idxs = scores.topk(topk, dim=-1)
             out.append(torch.where(torch.isfinite(vals) & (idxs < compress_lens), idxs, -1))
+        return torch.cat(out, dim=0), None if new_candidates is None else torch.cat(new_candidates, dim=0)
+
+    @torch.no_grad()
+    def _select_topk(self, x, qr, state, sq, n_c, docs: Optional[PackedDocs] = None):
+        """Indexer top-k over the shared compressed positions: ``[b, sq, topk]`` int32, -1 = none. Packed (``docs``):
+        scored per document, indices are rows of the stream's compressed KV."""
+        indexer = self.indexer
+        q, _ = indexer.linear_wq_b(qr.detach())
+        q = q.view(sq, q.size(1), indexer.n_heads, indexer.head_dim)
+        q = self._rope(q, sq, 1, docs)
+        if FAKE_QUANT_KV == fake_quant.RECIPE:
+            q = fake_quant.index_q(q)
+        q = q.float()
+        weights, _ = indexer.linear_weights_proj(x.detach())
+        weights = weights.float() * (indexer.softmax_scale * indexer.n_heads**-0.5)
+        k = state.indexer_k.float()  # [n_c, b, d]
+        if docs is None:
+            out, candidates = self._score_topk(q, weights, k, state.candidates)
+            if self.is_candidate_source:
+                state.candidates = candidates
+            return out.permute(1, 0, 2).to(torch.int32).contiguous()
+        bounds = docs.compression(self.compress_ratio).bounds
+        width = max(min(indexer.index_topk, c1 - c0) for c0, c1 in zip(bounds[:-1], bounds[1:]))
+        out = torch.full((sq, 1, width), -1, dtype=torch.long, device=q.device)
+        candidates = []
+        for d, (s, e, c0, c1) in enumerate(zip(docs.bounds[:-1], docs.bounds[1:], bounds[:-1], bounds[1:])):
+            if c1 == c0:  # no compressed position
+                candidates.append(None)
+                continue
+            doc_out, doc_candidates = self._score_topk(
+                q[s:e], weights[s:e], k[c0:c1], state.candidates[d] if self.uses_candidates else None
+            )
+            out[s:e, :, : doc_out.size(-1)] = torch.where(doc_out >= 0, doc_out + c0, -1)
+            candidates.append(doc_candidates)
         if self.is_candidate_source:
-            state.candidates = torch.cat(candidates, dim=0)
-        return torch.cat(out, dim=0).permute(1, 0, 2).to(torch.int32).contiguous()
+            state.candidates = candidates
+        return out.permute(1, 0, 2).to(torch.int32).contiguous()
 
     def forward(
         self,
@@ -519,13 +681,19 @@ class CompressedSparseAttention2(MegatronModule):
         boundary_kv=None,
     ):
         assert attention_mask is None, "DeepSeek-V4.1 attention uses an implicit causal mask"
-        assert packed_seq_params is None, "packed sequences are not supported for DeepSeek-V4.1 attention"
         # megatron-core's DSv4 hybrid attention (since ed9c2c8c) passes the left-boundary rows a THD context-parallel
-        # rank borrows from its neighbour. They are only set under THD context parallelism, which this path does not
-        # support (packed sequences are rejected above), so they are always None here.
+        # rank borrows from its neighbour. They are only set under THD context parallelism, which this attention does
+        # not support (asserted when built), so they are always None here.
         assert (
             boundary_hidden is None and boundary_kv is None
         ), "context-parallel boundary rows are not supported for DeepSeek-V4.1 attention"
+        docs = None
+        if packed_seq_params is not None:
+            # THD from DSv4HybridAttention: query [t, heads, dim], key [t, 1, dim], x [t, 1, hidden] and qr
+            # [t, q_lora_rank] (this rank's t / tp rows of both under sequence parallelism). Run it as one batch row.
+            docs = packed_docs(packed_seq_params)
+            assert query.size(0) == docs.total, f"packed query has {query.size(0)} rows, boundaries {docs.total}"
+            query, key, qr = query.unsqueeze(1), key.unsqueeze(1), qr.unsqueeze(1)
         sq, b, _, _ = query.size()
         kv = key.squeeze(-2)
         if FAKE_QUANT_KV == "vllm":
@@ -534,7 +702,10 @@ class CompressedSparseAttention2(MegatronModule):
             kv = fake_quant_fp8_block(kv)
         elif FAKE_QUANT_KV == fake_quant.RECIPE:
             kv = fake_quant.window_kv(kv)
-        window_idxs = get_window_topk_idxs(self.window_size, b, sq, query.device)
+        if docs is None:
+            window_idxs = get_window_topk_idxs(self.window_size, b, sq, query.device)
+        else:
+            window_idxs = docs.window_idxs(self.window_size)
         compressed_idxs = None
         kv_full = kv
         if self.compress_ratio:
@@ -544,7 +715,7 @@ class CompressedSparseAttention2(MegatronModule):
             if self.sp_group is not None and (self.is_kv_source or self.is_index_source):
                 x, qr = self._gather_sequence(x, qr)
             if self.is_kv_source:
-                latent = self.compressor(x)
+                latent = self.compressor(x, None if docs is None else docs.compression(ratio))
                 state.compress_ratio = ratio
                 if latent is None:
                     state.global_kv = state.indexer_k = None
@@ -553,14 +724,14 @@ class CompressedSparseAttention2(MegatronModule):
                     if self.indexer is not None:
                         with torch.no_grad():
                             k, _ = self.indexer.linear_wk(latent.detach())
-                            state.indexer_k = self._rope(self.indexer.k_norm(k), n_c, ratio)
+                            state.indexer_k = self._rope(self.indexer.k_norm(k), n_c, ratio, docs)
                             if FAKE_QUANT_KV == fake_quant.RECIPE:
                                 state.indexer_k = fake_quant.index_k(state.indexer_k)
                     if FAKE_QUANT_KV == fake_quant.RECIPE:
                         # The NVFP4 writer quantizes the FP32 RoPE of the latent; take it before the in-place RoPE.
                         with torch.no_grad():
-                            exact_kv = self._rope(latent.detach().float(), n_c, ratio)
-                    state.global_kv = self._rope(latent, n_c, ratio)
+                            exact_kv = self._rope(latent.detach().float(), n_c, ratio, docs)
+                    state.global_kv = self._rope(latent, n_c, ratio, docs)
                     if FAKE_QUANT_KV == "vllm":
                         state.global_kv = fake_quant_fp8_ds_mla(
                             state.global_kv, state.global_kv.size(-1) - self.config.qk_pos_emb_head_dim
@@ -575,7 +746,7 @@ class CompressedSparseAttention2(MegatronModule):
             if state.global_kv is not None:
                 n_c = state.global_kv.size(0)
                 if self.is_index_source:
-                    state.global_indices = self._select_topk(x, qr, state, sq, n_c)
+                    state.global_indices = self._select_topk(x, qr, state, sq, n_c, docs)
                 compressed_idxs = torch.where(state.global_indices >= 0, state.global_indices + sq, -1)
                 kv_full = torch.cat([kv, state.global_kv], dim=0)
 

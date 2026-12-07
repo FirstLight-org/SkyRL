@@ -270,6 +270,36 @@ class TestSubSeqLengths:
         assert packed[0, 32:36].tolist() == [10, 11, 12, 13]
         assert packed[0, 48:50].tolist() == [20, 21]
 
+    def test_min_total_tokens_pads_only_the_end_of_a_short_stream(self):
+        """``min_total_tokens`` grows the last segment's trailing padding; a long enough stream is unchanged."""
+        from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
+            preprocess_packed_seqs,
+        )
+
+        input_ids = torch.zeros(2, 12, dtype=torch.long)
+        attention_mask = torch.zeros(2, 12, dtype=torch.bool)
+        input_ids[0, 7:] = torch.arange(1, 6)
+        attention_mask[0, 7:] = True
+        input_ids[1, 3:] = torch.arange(10, 19)
+        attention_mask[1, 3:] = True
+
+        with patch(
+            "skyrl.backends.skyrl_train.distributed.megatron.megatron_utils.mpu",
+            _mock_mpu(tp_size=4, cp_size=1),
+        ):
+            base, base_params = preprocess_packed_seqs(input_ids, attention_mask)
+            short, params = preprocess_packed_seqs(input_ids, attention_mask, min_total_tokens=30)
+            long, long_params = preprocess_packed_seqs(input_ids, attention_mask, min_total_tokens=20)
+
+        assert base_params.cu_seqlens_q.tolist() == [0, 8, 20]
+        # Rounded up to the TP alignment (4): 32 tokens, the second sequence's segment ends there.
+        assert params.cu_seqlens_q.tolist() == params.cu_seqlens_q_padded.tolist() == [0, 8, 32]
+        assert params.max_seqlen_q == params.max_seqlen_kv == 24
+        assert params.total_tokens == 32
+        assert short.shape == (1, 32)
+        assert torch.equal(short[:, :20], base) and not short[:, 20:].any()
+        assert long_params.cu_seqlens_q.tolist() == [0, 8, 20] and torch.equal(long, base)
+
 
 class TestMultiSeqCPLayout:
     """preprocess CP sharding layout with CP > 1.

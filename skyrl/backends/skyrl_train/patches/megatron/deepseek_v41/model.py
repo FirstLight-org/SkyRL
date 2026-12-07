@@ -9,6 +9,7 @@ Parity reference: ``Block.forward`` / ``Transformer.forward`` in the checkpoint'
   The stack's ``hc_head_*`` parameters are removed.
 - Engram: ``engram_layer_ids`` add an n-gram lookup to the mHC streams before the block's attention.
 - ``SKYRL_DSV41_FAKE_QUANT=vllm_sm100``: the forward runs on the rollout engine's quantized values (``fake_quant``).
+- Packed (THD) microbatches: the Engram n-grams restart at each document (``attention.PackedDocs``).
 
 Per-forward state (``attention.forward_state()``: the attention's ``CSA2State``, the pending ``pre``, engram hash
 ids) is reset when ``HybridModel.forward`` starts.
@@ -24,6 +25,7 @@ from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41.attention import (
     forward_state,
     is_v41,
     logical_layer_id,
+    packed_docs,
 )
 
 _APPLIED = False
@@ -71,11 +73,14 @@ def apply_deepseek_v41_patches() -> bool:
         if is_v41(self.config):
             state = forward_state()
             state.reset()
+            packed_seq_params = kwargs.get("packed_seq_params")
+            docs = packed_docs(packed_seq_params) if packed_seq_params is not None else None
             engram = _engram(self.config)
             if engram is not None and input_ids is not None:
                 hasher = get_hasher(engram)
                 # [b, s, L, cols] -> [s, b, L, cols] to match the [s, b, ...] activations.
-                state.engram_hashes = hasher(input_ids).transpose(0, 1).contiguous()
+                positions = None if docs is None else docs.positions
+                state.engram_hashes = hasher(input_ids, positions).transpose(0, 1).contiguous()
             if fake_quant.ENABLED:
                 return fake_quant.run_forward(self, lambda: model_forward(self, input_ids, *args, **kwargs))
         return model_forward(self, input_ids, *args, **kwargs)
