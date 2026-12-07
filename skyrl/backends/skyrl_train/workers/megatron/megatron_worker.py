@@ -71,6 +71,9 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_clip_grads_mixed_dtype im
 from skyrl.backends.skyrl_train.patches.megatron.patch_dist_ckpt_exchange_wait import (
     apply_dist_ckpt_exchange_wait_patch,
 )
+from skyrl.backends.skyrl_train.patches.megatron.patch_ddp_host_staged_params import (
+    apply_ddp_host_staged_params_patch,
+)
 from skyrl.backends.skyrl_train.patches.megatron.patch_dist_optim_te_load_state_dict import (
     apply_dist_optim_te_load_state_dict_patch,
 )
@@ -85,6 +88,9 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_hybrid_indexer import
 )
 from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_index_share import (
     patch_dsa_index_share,
+)
+from skyrl.backends.skyrl_train.patches.megatron.patch_grad_accum_fusion import (
+    apply_grad_accum_fusion_patch,
 )
 from skyrl.backends.skyrl_train.patches.megatron.patch_packed_per_expert_sharded_state_dict import (
     apply_packed_per_expert_sharded_state_dict_patch,
@@ -187,6 +193,10 @@ apply_distopt_mixed_dtype_group_index_patch()
 # Grad norm / clip over mixed fp32/bf16 decoupled grads (precision-aware optimizer on mHC models).
 # TODO: remove once NVIDIA/Megatron-LM#7279 is in the pinned megatron-core (see patches/megatron/README.md).
 apply_clip_grads_mixed_dtype_patch()
+# Build DDP buffers from host-staged parameters: no second device copy while param_data / grad_data are allocated.
+apply_ddp_host_staged_params_patch()
+# gradient_accumulation_fusion for megatron-core's own linears (the output layer) without apex.
+apply_grad_accum_fusion_patch()
 
 
 # Selective-recompute modules an attention variant cannot take.
