@@ -8,6 +8,7 @@ Parity reference: ``Block.forward`` / ``Transformer.forward`` in the checkpoint'
 - No ``hc_head``: the final collapse uses the last sublayer's ``pre`` (V4 has a learned output contraction).
   The stack's ``hc_head_*`` parameters are removed.
 - Engram: ``engram_layer_ids`` add an n-gram lookup to the mHC streams before the block's attention.
+- ``SKYRL_DSV41_FAKE_QUANT=vllm_sm100``: the forward runs on the rollout engine's quantized values (``fake_quant``).
 
 Per-forward state (``attention.forward_state()``: the attention's ``CSA2State``, the pending ``pre``, engram hash
 ids) is reset when ``HybridModel.forward`` starts.
@@ -18,6 +19,7 @@ import os
 
 import torch
 
+from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41 import fake_quant
 from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41.attention import (
     forward_state,
     is_v41,
@@ -74,6 +76,8 @@ def apply_deepseek_v41_patches() -> bool:
                 hasher = get_hasher(engram)
                 # [b, s, L, cols] -> [s, b, L, cols] to match the [s, b, ...] activations.
                 state.engram_hashes = hasher(input_ids).transpose(0, 1).contiguous()
+            if fake_quant.ENABLED:
+                return fake_quant.run_forward(self, lambda: model_forward(self, input_ids, *args, **kwargs))
         return model_forward(self, input_ids, *args, **kwargs)
 
     hybrid_model.HybridModel.forward = forward
@@ -83,9 +87,10 @@ def apply_deepseek_v41_patches() -> bool:
 
     @functools.wraps(compute_mappings)
     def delayed_compute_mappings(self, x):
-        h_pre, h_post, h_res = compute_mappings(self, x)
         if not is_v41(self.config):
-            return h_pre, h_post, h_res
+            return compute_mappings(self, x)
+        # Fake quant keeps the engine's FP32 coefficients (megatron-core rounds them to BF16).
+        h_pre, h_post, h_res = (fake_quant.mhc_mappings if fake_quant.ENABLED else compute_mappings)(self, x)
         state = forward_state()
         used = getattr(state, "pending_pre", None)
         if used is None:

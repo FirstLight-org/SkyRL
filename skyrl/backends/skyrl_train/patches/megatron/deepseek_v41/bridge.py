@@ -62,6 +62,27 @@ register_deepseek_v41_config()
 apply_deepseek_v41_patches()
 
 
+def requantize_like_release(hf_param: str, weight: torch.Tensor, source_scale: torch.Tensor):
+    """Weight sync's re-quantization of an exported BF16 weight: packed MXFP4 for routed experts with an MXFP4 scale,
+    else FP8 with 32x32 blocks. Returns ``(codes, scale)``."""
+    if _dsv4_use_mxfp4_export(hf_param, weight, source_scale):
+        return quantization_utils.quantize_mxfp4_e2m1_like_scale(weight, source_scale, name=hf_param)
+    return quantization_utils.quantize_fp8_e4m3fn_like_scale(
+        weight, source_scale, name=hf_param, block_size=FP8_BLOCK_SIZE
+    )
+
+
+def dequantize_like_release(
+    hf_param: str, weight: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    """Decode released codes as the loader does: packed MXFP4 (int8) or FP8 with 32x32 blocks."""
+    if weight.dtype == torch.int8:
+        return quantization_utils.dequantize_mxfp4_e2m1_packed(weight, scale, dtype=dtype)
+    return quantization_utils.dequantize_fp8_e4m3fn_with_scale(
+        weight, scale, name=hf_param, block_size=FP8_BLOCK_SIZE, dtype=dtype
+    )
+
+
 def _layer_roles(hf_config):
     n = int(hf_config.num_hidden_layers)
     ratios = [int(r) for r in hf_config.compress_ratios[:n]]
@@ -193,9 +214,7 @@ class DeepSeekV41Bridge(DeepSeekV4Bridge):
         if name.endswith(".weight") and name in hf_state_dict and scale_key in hf_state_dict:
             weight = hf_state_dict[name]
             if weight.dtype == torch.float8_e4m3fn:
-                return quantization_utils.dequantize_fp8_e4m3fn_with_scale(
-                    weight, hf_state_dict[scale_key], name=name, block_size=FP8_BLOCK_SIZE, dtype=torch.bfloat16
-                )
+                return dequantize_like_release(name, weight, hf_state_dict[scale_key])
         return super().maybe_modify_loaded_hf_weight(hf_param, hf_state_dict)
 
     def maybe_modify_converted_hf_weight(self, task, converted_weights_dict, hf_state_dict):
@@ -226,15 +245,7 @@ class DeepSeekV41Bridge(DeepSeekV4Bridge):
             if scale_key not in hf_state_dict:
                 result[hf_param] = weight
                 continue
-            source_scale = hf_state_dict[scale_key]
-            if _dsv4_use_mxfp4_export(hf_param, weight, source_scale):
-                q_weight, q_scale = quantization_utils.quantize_mxfp4_e2m1_like_scale(
-                    weight, source_scale, name=hf_param
-                )
-            else:
-                q_weight, q_scale = quantization_utils.quantize_fp8_e4m3fn_like_scale(
-                    weight, source_scale, name=hf_param, block_size=FP8_BLOCK_SIZE
-                )
+            q_weight, q_scale = requantize_like_release(hf_param, weight, hf_state_dict[scale_key])
             result[hf_param] = q_weight
             result[scale_key] = q_scale
         return result
