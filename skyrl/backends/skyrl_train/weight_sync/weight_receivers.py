@@ -276,6 +276,15 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
         skyrl_before_weight_update()
         # A round that failed part-way must not leak its partial stacked NVFP4 layers into this one.
         self._skyrl_nvfp4_stacked = None
+        from skyrl.backends.skyrl_train.patches.vllm.patch_reload_index_tensors import (
+            clear_moe_permute_index_caches,
+            record_moe_kernel_constants,
+        )
+
+        # A level-2 sleep leaves the MXFP4 permute-index caches the reload's preparation reads holding garbage.
+        clear_moe_permute_index_caches(self.model)
+        # The reload rebuilds the MoE experts kernel objects; the startup decode graphs read the load-time ones'.
+        record_moe_kernel_constants(self.model)
         with torch.device(self.device):
             super().start_weight_update()
 
@@ -317,6 +326,10 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
         from skyrl.backends.skyrl_train.patches.vllm.patch_moe_kernel_constants import (
             restore_moe_kernel_constants,
         )
+        from skyrl.backends.skyrl_train.patches.vllm.patch_reload_index_tensors import (
+            rebind_moe_kernel_constants,
+            rebuild_moe_kernels_over_layer_params,
+        )
 
         stacked = getattr(self, "_skyrl_nvfp4_stacked", None)
         self._skyrl_nvfp4_stacked = None
@@ -324,8 +337,11 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
             stacked.finish()  # raises on a stacked layer that never completed
         with torch.device(self.device):
             super().finish_weight_update()
+            # The reload built each MoE kernel over its materialized copies, outside the sleep pool.
+            rebuild_moe_kernels_over_layer_params(self.model)
             # A level-2 sleep zeroes MoE kernel constants that no reload rebuilds.
             restore_moe_kernel_constants(self.model)
+            rebind_moe_kernel_constants(self.model)
         skyrl_after_weight_update()
         empty_cuda_cache_rocm()
 
