@@ -564,7 +564,9 @@ def _unlock_rank_dir(rank_dir: str) -> None:
         os.close(fd)
 
 
-def build_optimizer_offloaded_to_disk(model_chunks, config, settings: MegatronOptimizerOffloadToDiskConfig):
+def build_optimizer_offloaded_to_disk(
+    model_chunks, config, settings: MegatronOptimizerOffloadToDiskConfig, **optimizer_kwargs
+):
     """``get_megatron_optimizer`` with every ``DistributedOptimizer`` built as an ``OffloadedDistributedOptimizer``.
 
     ``settings.dir`` is this run's state directory; each rank uses ``<dir>/rank<global rank>/``."""
@@ -586,7 +588,7 @@ def build_optimizer_offloaded_to_disk(model_chunks, config, settings: MegatronOp
     _build_context = _BuildContext(settings)
     try:
         with _construct_distributed_optimizer_as(OffloadedDistributedOptimizer):
-            optimizer = get_megatron_optimizer(config=config, model_chunks=model_chunks)
+            optimizer = get_megatron_optimizer(config=config, model_chunks=model_chunks, **optimizer_kwargs)
     finally:
         _build_context = None
     if not all(

@@ -703,6 +703,7 @@ def preprocess_packed_seqs(
     fp8_enabled: bool = False,
     fp8_recipe: Optional[str] = None,
     shard_for_cp: bool = True,
+    min_total_tokens: int = 0,
 ) -> tuple[torch.Tensor, PackedSeqParams]:
     """
     Preprocess packed sequences.
@@ -730,6 +731,9 @@ def preprocess_packed_seqs(
     sub-sequence still padded to the CP alignment) for models that apply the CP
     split themselves, such as Megatron-Bridge's Qwen3VLModel: its mRoPE positions
     and image-feature placement need the whole stream.
+
+    ``min_total_tokens`` pads the last sub-sequence so the stream is at least this
+    long (rounded up to the alignment); ``cu_seqlens`` is unchanged.
     """
     tp_size = mpu.get_tensor_model_parallel_world_size()
     cp_size = mpu.get_context_parallel_world_size()
@@ -781,6 +785,10 @@ def preprocess_packed_seqs(
 
     pad_size = (align_size - seqlens_in_batch % align_size) % align_size
     seqlens_in_batch_padded = seqlens_in_batch + pad_size
+    if min_total_tokens > 0:
+        short = -(-min_total_tokens // align_size) * align_size - int(seqlens_in_batch_padded.sum())
+        if short > 0:
+            seqlens_in_batch_padded[-1] += short
 
     cu_seqlens = torch.zeros(num_subseqs + 1, dtype=torch.int32, device=input_ids.device)
     cu_seqlens[1:] = torch.cumsum(seqlens_in_batch, dim=0)

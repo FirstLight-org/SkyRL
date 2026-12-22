@@ -17,6 +17,7 @@ The trainable parts are ``linear_wkv`` (hashed rows -> one key per hc stream plu
 import json
 import os
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 import torch
@@ -130,11 +131,13 @@ class NgramHasher:
                 setattr(self, name, getattr(self, name).to(device))
 
     @torch.no_grad()
-    def __call__(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def __call__(self, input_ids: torch.Tensor, positions: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """``positions [s]``: token positions in their documents (packed ``[1, s]`` input); n-grams stop at starts."""
         self._to(input_ids.device)
         compressed = self.token_map[input_ids]
         seqlen = input_ids.size(1)
-        positions = torch.arange(seqlen, device=input_ids.device)
+        if positions is None:
+            positions = torch.arange(seqlen, device=input_ids.device)
         tokens = []
         for shift in range(self.max_ngram_size):
             shifted = torch.roll(compressed, shifts=shift, dims=1)
@@ -192,6 +195,9 @@ class DSv41Engram(MegatronModule):
         device = torch.cuda.current_device()
         self.q_weight = torch.nn.Parameter(torch.ones(self.hc_mult, self.dim, device=device, dtype=config.params_dtype))
         self.k_weight = torch.nn.Parameter(torch.ones(self.hc_mult, self.dim, device=device, dtype=config.params_dtype))
+        # Replicated but fed this rank's tokens under SP, so Megatron sums their grads over TP (as for ``linear_wkv``).
+        for param in (self.q_weight, self.k_weight):
+            param.sequence_parallel = config.sequence_parallel
         self._table = None  # (fp8 rows [part, head_dim], e8m0 scales [part, head_dim/32], row_start)
 
     def _load_table(self, device):

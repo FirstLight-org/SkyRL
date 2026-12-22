@@ -1,6 +1,6 @@
 """Hybrid stack spec for DeepSeek-V4.1: megatron-core's default hybrid stack with the C/H/W attention
-layers swapped to the V4.1 attention (``attention.py``). Everything else (MoE layers, mHC wrapping, the
-stack) is megatron-core's."""
+layers swapped to the V4.1 attention (``attention.py``), including its replicated ``wkv`` (``SharedKVLinear``).
+Everything else (MoE layers, mHC wrapping, the stack) is megatron-core's."""
 
 import copy
 from functools import partial
@@ -12,6 +12,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41.attention import (
     CompressedSparseAttention2,
     DSv41HybridSelfAttention,
+    SharedKVLinear,
 )
 
 
@@ -23,4 +24,5 @@ def deepseek_v41_hybrid_stack_spec():
         attention = layer_spec.submodules.self_attention
         attention.module = DSv41HybridSelfAttention
         attention.submodules.core_attention = partial(CompressedSparseAttention2)
+        attention.submodules.linear_kv_proj = SharedKVLinear
     return spec

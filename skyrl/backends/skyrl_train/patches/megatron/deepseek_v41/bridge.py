@@ -11,6 +11,7 @@ its own copy), so weight sync skips them.
 
 import dataclasses
 import os
+from dataclasses import dataclass
 
 import torch
 from megatron.bridge.models.conversion import quantization_utils
@@ -61,6 +62,27 @@ register_deepseek_v41_config()
 apply_deepseek_v41_patches()
 
 
+def requantize_like_release(hf_param: str, weight: torch.Tensor, source_scale: torch.Tensor):
+    """Weight sync's re-quantization of an exported BF16 weight: packed MXFP4 for routed experts with an MXFP4 scale,
+    else FP8 with 32x32 blocks. Returns ``(codes, scale)``."""
+    if _dsv4_use_mxfp4_export(hf_param, weight, source_scale):
+        return quantization_utils.quantize_mxfp4_e2m1_like_scale(weight, source_scale, name=hf_param)
+    return quantization_utils.quantize_fp8_e4m3fn_like_scale(
+        weight, source_scale, name=hf_param, block_size=FP8_BLOCK_SIZE
+    )
+
+
+def dequantize_like_release(
+    hf_param: str, weight: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    """Decode released codes as the loader does: packed MXFP4 (int8) or FP8 with 32x32 blocks."""
+    if weight.dtype == torch.int8:
+        return quantization_utils.dequantize_mxfp4_e2m1_packed(weight, scale, dtype=dtype)
+    return quantization_utils.dequantize_fp8_e4m3fn_with_scale(
+        weight, scale, name=hf_param, block_size=FP8_BLOCK_SIZE, dtype=dtype
+    )
+
+
 def _layer_roles(hf_config):
     n = int(hf_config.num_hidden_layers)
     ratios = [int(r) for r in hf_config.compress_ratios[:n]]
@@ -79,10 +101,38 @@ def _local_checkpoint_dir(name_or_path: str) -> str:
     return snapshot_download(name_or_path)
 
 
+@dataclass
+class DeepSeekV41HybridModelProvider(DeepSeekV4HybridModelProvider):
+    """V4's provider with TP: megatron-core asserts TP 1 for ``dsv4_hybrid``, so ``finalize`` checks V4.1's TP needs and
+    runs the rest of the validation at TP 1 (only the expert TP default and GTP depend on TP; handled here)."""
+
+    def finalize(self) -> None:
+        tp = self.tensor_model_parallel_size
+        if tp == 1:
+            return super().finalize()
+        if self.num_attention_heads % tp or self.output_projection_groups % tp:
+            raise ValueError(
+                f"DeepSeek-V4.1 shards its {self.num_attention_heads} query heads in {self.output_projection_groups} "
+                f"output groups over TP: TP {tp} must divide both"
+            )
+        if not self.sequence_parallel:
+            raise ValueError("DeepSeek-V4.1 under tensor parallelism requires sequence parallelism")
+        if self.tensor_parallel_num_weight_shards is not None:
+            raise ValueError("DeepSeek-V4.1 under tensor parallelism does not support GTP weight sharding")
+        if self.expert_tensor_parallel_size is None:
+            # megatron-bridge's default (1 under expert parallelism), else megatron-core's (the TP size).
+            self.expert_tensor_parallel_size = 1 if self.expert_model_parallel_size > 1 else tp
+        self.tensor_model_parallel_size, self.sequence_parallel = 1, False
+        try:
+            super().finalize()
+        finally:
+            self.tensor_model_parallel_size, self.sequence_parallel = tp, True
+
+
 @MegatronModelBridge.register_bridge(
     source="DeepseekV41ForCausalLM",
     target=HybridModel,
-    provider=DeepSeekV4HybridModelProvider,
+    provider=DeepSeekV41HybridModelProvider,
     model_type="deepseek_v41",
 )
 class DeepSeekV41Bridge(DeepSeekV4Bridge):
@@ -164,9 +214,7 @@ class DeepSeekV41Bridge(DeepSeekV4Bridge):
         if name.endswith(".weight") and name in hf_state_dict and scale_key in hf_state_dict:
             weight = hf_state_dict[name]
             if weight.dtype == torch.float8_e4m3fn:
-                return quantization_utils.dequantize_fp8_e4m3fn_with_scale(
-                    weight, hf_state_dict[scale_key], name=name, block_size=FP8_BLOCK_SIZE, dtype=torch.bfloat16
-                )
+                return dequantize_like_release(name, weight, hf_state_dict[scale_key])
         return super().maybe_modify_loaded_hf_weight(hf_param, hf_state_dict)
 
     def maybe_modify_converted_hf_weight(self, task, converted_weights_dict, hf_state_dict):
@@ -197,15 +245,7 @@ class DeepSeekV41Bridge(DeepSeekV4Bridge):
             if scale_key not in hf_state_dict:
                 result[hf_param] = weight
                 continue
-            source_scale = hf_state_dict[scale_key]
-            if _dsv4_use_mxfp4_export(hf_param, weight, source_scale):
-                q_weight, q_scale = quantization_utils.quantize_mxfp4_e2m1_like_scale(
-                    weight, source_scale, name=hf_param
-                )
-            else:
-                q_weight, q_scale = quantization_utils.quantize_fp8_e4m3fn_like_scale(
-                    weight, source_scale, name=hf_param, block_size=FP8_BLOCK_SIZE
-                )
+            q_weight, q_scale = requantize_like_release(hf_param, weight, hf_state_dict[scale_key])
             result[hf_param] = q_weight
             result[scale_key] = q_scale
         return result
@@ -245,10 +285,12 @@ class DeepSeekV41Bridge(DeepSeekV4Bridge):
                 AutoMapping(f"{inner}.input_layernorm.weight", f"{ck}.attn_norm.weight"),
                 AutoMapping(f"{attn}.linear_q_down_proj.weight", f"{ck}.attn.wq_a.weight"),
                 AutoMapping(f"{attn}.q_layernorm.weight", f"{ck}.attn.q_norm.weight"),
+                # Query heads are split over TP (attention.py): wq_b by head (column-parallel), wo_a by output group,
+                # wo_b row-parallel over the groups, the sinks by head. The single KV head (wkv) is replicated.
                 AutoMapping(f"{attn}.linear_q_up_proj.weight", f"{ck}.attn.wq_b.weight"),
-                AutoMapping(f"{attn}.linear_kv_proj.weight", f"{ck}.attn.wkv.weight"),
+                ReplicatedMapping(f"{attn}.linear_kv_proj.weight", f"{ck}.attn.wkv.weight"),
                 AutoMapping(f"{attn}.kv_layernorm.weight", f"{ck}.attn.kv_norm.weight"),
-                ReplicatedMapping(f"{attn}.linear_o_group_proj", f"{ck}.attn.wo_a.weight"),
+                ColumnParallelMapping(f"{attn}.linear_o_group_proj", f"{ck}.attn.wo_a.weight"),
                 AutoMapping(f"{attn}.linear_proj.weight", f"{ck}.attn.wo_b.weight"),
                 ColumnParallelMapping(f"{core}.attn_sink", f"{ck}.attn.attn_sink"),
             ]

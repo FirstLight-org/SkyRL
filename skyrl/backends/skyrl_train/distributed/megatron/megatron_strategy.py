@@ -4,6 +4,7 @@ import os
 import random
 import re
 import shutil
+import sys
 import tempfile
 from typing import List, Optional, Union
 
@@ -210,6 +211,13 @@ except ImportError:
 torch.serialization.add_safe_globals(_safe_globals)
 
 
+def _weights_changed() -> None:
+    """Drop copies derived from the weights (DeepSeek-V4.1 fake quant's decoded weights) before they change or move."""
+    fake_quant = sys.modules.get("skyrl.backends.skyrl_train.patches.megatron.deepseek_v41.fake_quant")
+    if fake_quant is not None:
+        fake_quant.weights_changed()
+
+
 class MegatronStrategy(DistributedStrategy):
     """
     The strategy for training with Megatron.
@@ -275,6 +283,7 @@ class MegatronStrategy(DistributedStrategy):
         so it is offloaded whenever ``offload_optimizer`` is requested even if
         ``optimizer is None`` (e.g. ``policy.inference_only_init=True`` flows).
         """
+        _weights_changed()
         if offload_model:
             offload_megatron_model_to_cpu(model, is_lora=self.is_lora)
         if offload_optimizer:
@@ -296,6 +305,7 @@ class MegatronStrategy(DistributedStrategy):
             load_megatron_grads_to_gpu(model)
             if optimizer is not None:
                 load_megatron_optimizer(optimizer)
+        _weights_changed()
         torch.cuda.synchronize()
 
     def backward(self, loss: torch.Tensor, model, optimizer: optim.Optimizer, **kwargs) -> None:
@@ -310,6 +320,7 @@ class MegatronStrategy(DistributedStrategy):
         **kwargs,
     ) -> Optional[Float[torch.Tensor, "1"]]:
         """Perform optimizer step"""
+        _weights_changed()
         _, grad_norm, _ = optimizer.step()
         scheduler.step(1)
         optimizer.zero_grad()
@@ -411,9 +422,11 @@ class MegatronStrategy(DistributedStrategy):
         # As in save_checkpoint; the buffers are restored after the loaded state dicts are freed, and the
         # load's transient memory is returned so NCCL can allocate at the first step after a resume.
         grads_released = self._release_grad_buffers(model)
+        _weights_changed()
         try:
             return self._load_checkpoint(model, *args, **kwargs)
         finally:
+            _weights_changed()
             if grads_released:
                 load_megatron_grads_to_gpu(model.actor_module)
             torch.cuda.empty_cache()

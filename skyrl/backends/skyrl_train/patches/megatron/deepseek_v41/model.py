@@ -8,6 +8,8 @@ Parity reference: ``Block.forward`` / ``Transformer.forward`` in the checkpoint'
 - No ``hc_head``: the final collapse uses the last sublayer's ``pre`` (V4 has a learned output contraction).
   The stack's ``hc_head_*`` parameters are removed.
 - Engram: ``engram_layer_ids`` add an n-gram lookup to the mHC streams before the block's attention.
+- ``SKYRL_DSV41_FAKE_QUANT=vllm_sm100``: the forward runs on the rollout engine's quantized values (``fake_quant``).
+- Packed (THD) microbatches: the Engram n-grams restart at each document (``attention.PackedDocs``).
 
 Per-forward state (``attention.forward_state()``: the attention's ``CSA2State``, the pending ``pre``, engram hash
 ids) is reset when ``HybridModel.forward`` starts.
@@ -18,10 +20,12 @@ import os
 
 import torch
 
+from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41 import fake_quant
 from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41.attention import (
     forward_state,
     is_v41,
     logical_layer_id,
+    packed_docs,
 )
 
 _APPLIED = False
@@ -69,11 +73,16 @@ def apply_deepseek_v41_patches() -> bool:
         if is_v41(self.config):
             state = forward_state()
             state.reset()
+            packed_seq_params = kwargs.get("packed_seq_params")
+            docs = packed_docs(packed_seq_params) if packed_seq_params is not None else None
             engram = _engram(self.config)
             if engram is not None and input_ids is not None:
                 hasher = get_hasher(engram)
                 # [b, s, L, cols] -> [s, b, L, cols] to match the [s, b, ...] activations.
-                state.engram_hashes = hasher(input_ids).transpose(0, 1).contiguous()
+                positions = None if docs is None else docs.positions
+                state.engram_hashes = hasher(input_ids, positions).transpose(0, 1).contiguous()
+            if fake_quant.ENABLED:
+                return fake_quant.run_forward(self, lambda: model_forward(self, input_ids, *args, **kwargs))
         return model_forward(self, input_ids, *args, **kwargs)
 
     hybrid_model.HybridModel.forward = forward
@@ -83,9 +92,10 @@ def apply_deepseek_v41_patches() -> bool:
 
     @functools.wraps(compute_mappings)
     def delayed_compute_mappings(self, x):
-        h_pre, h_post, h_res = compute_mappings(self, x)
         if not is_v41(self.config):
-            return h_pre, h_post, h_res
+            return compute_mappings(self, x)
+        # Fake quant keeps the engine's FP32 coefficients (megatron-core rounds them to BF16).
+        h_pre, h_post, h_res = (fake_quant.mhc_mappings if fake_quant.ENABLED else compute_mappings)(self, x)
         state = forward_state()
         used = getattr(state, "pending_pre", None)
         if used is None:
@@ -150,6 +160,9 @@ def apply_deepseek_v41_patches() -> bool:
         if getattr(self, "engram", None) is not None:
             hashes = forward_state().engram_hashes
             assert hashes is not None, "DeepSeek-V4.1 engram needs the model's input_ids"
+            if self.config.sequence_parallel:
+                # The hashes cover the whole sequence; under SP this layer holds only this rank's tokens.
+                hashes = hashes.chunk(self.tp_group.size(), dim=0)[self.tp_group.rank()]
             hidden_states = self.engram(hidden_states, hashes[:, :, self.engram_hash_index])
         return layer_forward(self, hidden_states, *args, **kwargs)
 

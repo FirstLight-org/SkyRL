@@ -271,6 +271,9 @@ class BasePPOExp:
                 PolicyWorker,
                 RefWorker,
             )
+
+            if self.cfg.isoexec is not None:
+                from isoexec.integrations.skyrl.workers import PolicyWorker, RefWorker
         else:
             raise ValueError(f"Unknown strategy type: {self.cfg.trainer.strategy}")
 
@@ -410,6 +413,10 @@ class BasePPOExp:
 @ray.remote(num_cpus=1)
 def skyrl_entrypoint(cfg: SkyRLTrainConfig):
     # make sure that the training loop is not run on the head node.
+    if path := os.environ.get("SKYRL_ROLLOUT_AUDIT_LOG"):
+        from skyrl.train.utils.utils import add_rollout_audit_log
+
+        add_rollout_audit_log(path)
     exp = BasePPOExp(cfg)
     exp.run()
 

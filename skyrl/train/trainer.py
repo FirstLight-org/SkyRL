@@ -1,4 +1,5 @@
 import asyncio
+import json
 import math
 import os
 import shutil
@@ -54,6 +55,7 @@ from skyrl.env_vars import SKYRL_RAY_PG_TIMEOUT_IN_S
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.dataset import PromptDataset
 from skyrl.train.dataset.preprocess import (
+    collate_rollout_full_logprobs,
     compute_prompt_boundaries,
     compute_prompt_mini_batch_boundaries,
     convert_prompts_responses_to_batch_tensors,
@@ -103,6 +105,64 @@ from skyrl.train.utils.trajectory_logging import TrajectoryLogger, pretty_print_
 from skyrl.train.utils.utils import ResolvedPlacementGroup, configure_ray_worker_logging
 from skyrl.train.utils.vllm_metrics_scraper import VLLMMetricsScraper
 
+# Per-step values the opt-in rollout audit (SKYRL_ROLLOUT_AUDIT_LOG) writes to the coordinator log.
+STEP_AUDIT_KEYS = (
+    "policy/grad_norm",
+    "timing/step",
+    "timing/generate",
+    "timing/fwd_logprobs_values_reward",
+    "timing/policy_logprob_forward",
+    "timing/policy_train",
+    "timing/policy_forward_backward",
+    "timing/policy_optim_step",
+    "timing/sync_weights",
+    "timing/sync_weights_only_transfer",
+    "generate/returned_response_tokens",
+    "generate/returned_response_count",
+    "generate/min_num_tokens",
+    "generate/max_num_tokens",
+    "generate/response_length_max",
+    "generate/response_length_p50",
+    "generate/response_length_p90",
+    "generate/responses_at_length_cap",
+    "generate/responses_stopped_by_length",
+    "generate/tokens_per_second",
+    "trainer/policy_train_tokens",
+    "trainer/policy_train_tokens_per_second",
+    "reward/avg_raw_reward",
+    "policy/rollout_train_mismatched_tokens",
+    "policy/rollout_train_audited_tokens",
+    "policy/rollout_train_logprobs_abs_diff_max",
+    "policy/rollout_train_logprobs_abs_diff_mean",
+)
+
+
+def _step_audit_enabled() -> bool:
+    return bool(os.environ.get("SKYRL_ROLLOUT_AUDIT_LOG") or os.environ.get("SKYRL_STEP_METRICS_JSONL"))
+
+
+def _step_record_value(value):
+    """JSON value of one tracker metric (a non-finite float as its string), or ``None`` to leave it out."""
+    if hasattr(value, "item") and getattr(value, "ndim", 0) == 0:
+        value = value.item()
+    if isinstance(value, bool) or isinstance(value, (int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    return None
+
+
+def _append_step_record(path: str, step: int, payload: Dict[str, Any]) -> None:
+    record = {"step": step}
+    for key, value in payload.items():
+        value = _step_record_value(value)
+        if value is not None:
+            record[key] = value
+    with open(path, "a") as stream:
+        stream.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
 
 class RayPPOTrainer:
     def __init__(
@@ -139,6 +199,8 @@ class RayPPOTrainer:
         self.all_metrics = {}
         self.all_timings = {}
         self.global_step = 0
+        # Response lengths of the current step, for the audit's length distribution.
+        self._audit_response_lengths: List[int] = []
 
         self._vllm_metrics_scraper: Optional[VLLMMetricsScraper] = (
             VLLMMetricsScraper() if cfg.generator.inference_engine.enable_ray_prometheus_stats else None
@@ -400,6 +462,18 @@ class RayPPOTrainer:
                             self._vllm_metrics_scraper.resume()
                         with Timer("generate", self.all_timings), deadline.operation("generate"):
                             generator_output: GeneratorOutput = await self.generate(generator_input)
+                        if _step_audit_enabled():
+                            lengths = [len(response) for response in generator_output["response_ids"]]
+                            cap = self.cfg.generator.sampling_params.max_generate_length
+                            reasons = generator_output.get("stop_reasons") or []
+                            for name, value in (
+                                ("generate/returned_response_tokens", sum(lengths)),
+                                ("generate/returned_response_count", len(lengths)),
+                                ("generate/responses_at_length_cap", sum(n >= cap for n in lengths)),
+                                ("generate/responses_stopped_by_length", sum(r == "length" for r in reasons)),
+                            ):
+                                self.all_metrics[name] = self.all_metrics.get(name, 0) + value
+                            self._audit_response_lengths.extend(lengths)
                         if self._vllm_metrics_scraper is not None:
                             self._vllm_metrics_scraper.pause()
 
@@ -553,6 +627,8 @@ class RayPPOTrainer:
                             train_time * self._num_training_gpus
                         )
                     self.all_metrics.update(self.policy_mfu_metrics(training_input))
+                    if _step_audit_enabled():
+                        self.all_metrics.update(self._step_rate_metrics(training_input))
                     # log epoch info
                     self.all_metrics.update(
                         {
@@ -592,6 +668,12 @@ class RayPPOTrainer:
 
                     self._fire("on_log", logs=log_payload)
 
+                    if os.environ.get("SKYRL_ROLLOUT_AUDIT_LOG"):
+                        audit = {key: log_payload[key] for key in STEP_AUDIT_KEYS if key in log_payload}
+                        logger.info("Rollout step metrics {}: {}", self.global_step, json.dumps(audit))
+                    if path := os.environ.get("SKYRL_STEP_METRICS_JSONL"):
+                        # Written before the tracker logs, so a failing external logger cannot lose the record.
+                        _append_step_record(path, self.global_step, log_payload)
                     self.tracker.log(log_payload, step=self.global_step, commit=True)
                     self.all_metrics = {}
                     self.all_timings = {}
@@ -957,6 +1039,8 @@ class RayPPOTrainer:
         loss_masks: List[List[int]] = generator_output["loss_masks"]
 
         logprobs: Optional[List[List[float]]] = generator_output.get("rollout_logprobs", None)
+        # The rows are copied into the batch tensor below; pop to avoid keeping the second copy.
+        rollout_full_logprobs = generator_output.pop("rollout_full_logprobs", None)
         rollout_expert_indices = generator_output.get("rollout_expert_indices", None)
         rollout_sample_support = generator_output.get("rollout_sample_support", None)
 
@@ -999,6 +1083,11 @@ class RayPPOTrainer:
                 attention_masks_tensor,
                 [len(indices) for indices in rollout_expert_indices],
             )
+        rollout_full_logprobs_tensor = None
+        if rollout_full_logprobs is not None:
+            rollout_full_logprobs_tensor = collate_rollout_full_logprobs(
+                rollout_full_logprobs, max_response=loss_masks_tensor.shape[1]
+            )
 
         # sanity check for off_policy_correction
         off_policy_correction = self.cfg.trainer.algorithm.off_policy_correction
@@ -1019,6 +1108,7 @@ class RayPPOTrainer:
                 "rewards": rewards_tensor,
                 "loss_mask": loss_masks_tensor,
                 "rollout_logprobs": rollout_logprobs_tensor,
+                "rollout_full_logprobs": rollout_full_logprobs_tensor,
                 "rollout_expert_indices": rollout_expert_indices_tensor,
                 "router_padding_mask": router_padding_mask,
                 SAMPLE_SUPPORT_FIELD: rollout_sample_support_tensor,
@@ -1387,12 +1477,33 @@ class RayPPOTrainer:
         output = self.dispatch.forward(model, data_fwd_pass)
         return loss_fn_outputs_to_tensor(output.loss_fn_outputs, key=key)
 
+    def _step_rate_metrics(self, training_input: TrainingInputBatch) -> Dict[str, float]:
+        """The audited step's response-length max/p50/p90, generated tokens per generate second and
+        ``attention_mask`` tokens per policy-train second."""
+        metrics: Dict[str, float] = {}
+        lengths, self._audit_response_lengths = self._audit_response_lengths, []
+        if lengths:
+            metrics["generate/response_length_max"] = max(lengths)
+            metrics["generate/response_length_p50"] = float(np.percentile(lengths, 50))
+            metrics["generate/response_length_p90"] = float(np.percentile(lengths, 90))
+        generate = self.all_timings.get("generate", 0.0)
+        if generate > 0 and "generate/returned_response_tokens" in self.all_metrics:
+            metrics["generate/tokens_per_second"] = self.all_metrics["generate/returned_response_tokens"] / generate
+        train = self.all_timings.get("policy_train", 0.0)
+        if training_input.get("attention_mask") is not None:
+            tokens = int(training_input["attention_mask"].sum().item())
+            metrics["trainer/policy_train_tokens"] = tokens
+            if train > 0:
+                metrics["trainer/policy_train_tokens_per_second"] = tokens / train
+        return metrics
+
     def _skip_policy_forward(self, training_input: TrainingInputBatch) -> bool:
         """Whether the policy forward pass producing the "old" logprobs can be skipped.
 
         Safe only when the loss optimizes against rollout logprobs and nothing else reads the
         old logprobs: rollout logprobs are present (these losses fall back to old logprobs
-        without them), the KL reward penalty is off, and off-policy correction is disabled.
+        without them), the KL reward penalty is off, off-policy correction is disabled, and neither
+        IsoExec nor the per-step rollout audit is on (both compare the old logprobs with the rollout's).
 
         `cispo` is anchor-dependent: with `cispo.cispo_anchor="rollout"` it optimizes against the
         rollout logprobs (like `rollout_is`) and never reads the old logprobs, so the forward can
@@ -1412,7 +1523,34 @@ class RayPPOTrainer:
             and training_input.get("rollout_logprobs", None) is not None
             and not algorithm.use_kl_in_reward
             and not off_policy_correction_enabled(algorithm.off_policy_correction)
+            and self.cfg.isoexec is None
+            and not _step_audit_enabled()
         )
+
+    def _isoexec_policy_forward(self, training_input: TrainingInputBatch, fwd_keys: List[str]) -> torch.Tensor:
+        """The policy forward; IsoExec raises after it unless its logprobs equal the rollout's."""
+        from isoexec.integrations.skyrl.audit import (
+            after_policy_forward,
+            before_policy_forward,
+        )
+
+        data_fwd_pass = training_input.select(
+            keys=[*fwd_keys, "rollout_full_logprobs", "rollout_logprobs", "loss_mask"],
+            metadata_keys=["response_length"],
+        )
+        # Rows are split across DP ranks and regrouped into micro-batches, so each carries its batch index.
+        data_fwd_pass["sample_indices"] = torch.arange(training_input.batch_size)
+        training_input.pop("rollout_full_logprobs")
+
+        before_policy_forward(self.cfg.isoexec, training_input, data_fwd_pass, global_step=self.global_step)
+        action_log_probs = self._execute_forward_pass(
+            "policy",
+            data_fwd_pass,
+            key="logprobs",
+            mini_batch_boundaries=training_input.metadata.get("policy_mini_batch_boundaries"),
+        )
+        self.all_metrics.update(after_policy_forward(training_input, data_fwd_pass, action_log_probs))
+        return action_log_probs
 
     @torch.no_grad()
     def fwd_logprobs_values_reward(
@@ -1435,6 +1573,9 @@ class RayPPOTrainer:
             - `["values"]`: Float[torch.Tensor, "batch_size response_len"]
         """
         fwd_keys = ["sequences", "attention_mask"]
+        if training_input.get("response_mask") is not None:
+            # With attention_mask, gives each row's prompt length (models keyed on the engine's prompt).
+            fwd_keys.append("response_mask")
         if training_input.get("rollout_expert_indices") is not None:
             fwd_keys.append("rollout_expert_indices")
         if training_input.get("router_padding_mask") is not None:
@@ -1473,13 +1614,17 @@ class RayPPOTrainer:
         # `_skip_policy_forward`), where the resulting logprobs are never read.
         if self._skip_policy_forward(training_input):
             action_log_probs = None
+        elif self.cfg.isoexec is not None:
+            with Timer("policy_logprob_forward", self.all_timings):
+                action_log_probs = self._isoexec_policy_forward(training_input, fwd_keys)
         else:
-            action_log_probs = self._execute_forward_pass(
-                "policy",
-                data_fwd_pass,
-                key="logprobs",
-                mini_batch_boundaries=training_input.metadata.get("policy_mini_batch_boundaries"),
-            )
+            with Timer("policy_logprob_forward", self.all_timings):
+                action_log_probs = self._execute_forward_pass(
+                    "policy",
+                    data_fwd_pass,
+                    key="logprobs",
+                    mini_batch_boundaries=training_input.metadata.get("policy_mini_batch_boundaries"),
+                )
 
         # Empty cache after all forward passes
         self.dispatch.empty_cache()
@@ -1510,6 +1655,21 @@ class RayPPOTrainer:
                 logprobs_diff_min = logprobs_diff.min().item()
                 logprobs_diff_mean = logprobs_diff.mean().item()
                 logprobs_diff_std = logprobs_diff.std().item()
+                if _step_audit_enabled():
+                    mask = training_input["loss_mask"] > 0
+                    rollout = training_input["rollout_logprobs"][mask].float().contiguous()
+                    trainer = action_log_probs[mask].float().contiguous()
+                    mismatches = (rollout.view(torch.int32) != trainer.view(torch.int32)).sum().item()
+                    self.all_metrics["policy/rollout_train_mismatched_tokens"] = mismatches
+                    self.all_metrics["policy/rollout_train_audited_tokens"] = rollout.numel()
+                    logger.info(
+                        "Rollout audit step {}: {} of {} differ; mean={} max={}",
+                        self.global_step,
+                        mismatches,
+                        rollout.numel(),
+                        logprobs_diff_mean,
+                        logprobs_diff_max,
+                    )
                 self.all_metrics.update(
                     {
                         "policy/rollout_train_logprobs_abs_diff_max": logprobs_diff_max,
@@ -1653,12 +1813,15 @@ class RayPPOTrainer:
         # Training loop over epochs and mini-batches
         for _epoch in range(self.cfg.trainer.update_epochs_per_batch):
             for chunk_refs in all_chunk_refs:
-                status = self.dispatch.forward_backward_from_staged(model, chunk_refs)
+                # Timed apart (``timing/{model}_forward_backward`` / ``_optim_step``), summed over mini-batches.
+                with Timer(f"{model}_forward_backward", self.all_timings):
+                    status = self.dispatch.forward_backward_from_staged(model, chunk_refs)
                 for k, v in status.metrics.items():
                     all_metrics[k].append(v)
 
                 # Optimizer step after each mini batch
-                grad_norm = self.dispatch.optim_step(model)
+                with Timer(f"{model}_optim_step", self.all_timings):
+                    grad_norm = self.dispatch.optim_step(model)
                 if grad_norm is not None:
                     all_metrics["grad_norm"].append(grad_norm)
 

@@ -317,3 +317,17 @@ def test_unpacked_layout_honors_extra_seq_align(monkeypatch, parallel_state):
 
     assert default.aligned_sequence_length == 216
     assert aligned.aligned_sequence_length == 256
+
+
+def test_packed_layout_honors_min_total_tokens(monkeypatch, parallel_state):
+    # The replay layout must match preprocess_packed_seqs(min_total_tokens=...)'s extended last segment.
+    monkeypatch.setattr(token_metadata, "get_packed_seq_align_size", lambda *args, **kwargs: 4)
+    attention_mask = torch.tensor([[0, 1, 1, 1], [0, 0, 1, 1]])
+
+    layout = token_metadata.build_token_metadata_layout(
+        attention_mask, attention_mask.device, packed=True, fp8_enabled=False, min_total_tokens=14
+    )
+
+    assert layout.cu_seqlens_padded.tolist() == [0, 4, 16]
+    assert layout.padded_sequence_lengths == [4, 12]
+    assert layout.aligned_sequence_length == 16
